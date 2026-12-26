@@ -5,7 +5,7 @@ Automated log of trending GitHub repositories, deduplicated across runs.
 - Source: GitHub Search API (`is:public created:>=<date> stars:>=25`, sorted by stars).
 - Drafts are collected every 2 hours. [Review and publish by PR](docs/review.md).
 - Each daily file contains one section per run (UTC time).
-- Dedup state lives in `data/seen.json` (90 days, up to 20,000 entries).
+- Dedup state lives in `data/seen.json`.
 
 ## Daily logs
 

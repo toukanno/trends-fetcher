@@ -98,13 +98,13 @@ def _request(url: str, token: str | None) -> object:
         },
     )
     if token:
-        req.add_header("Authorization", f"Bearer {token}")
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.load(resp)
 
 
 def search_repos(since: str, language: str | None, token: str | None) -> list[Repository]:
-    q_parts = [f"created:>={since}", f"stars:>={MIN_STARS}"]
+    q_parts = ["is:public", f"created:>={since}", f"stars:>={MIN_STARS}"]
     if language:
         q_parts.append(f"language:{language}")
     query = " ".join(q_parts)
@@ -120,13 +120,12 @@ def search_repos(since: str, language: str | None, token: str | None) -> list[Re
                 "page": page,
             }
         )
-        try:
-            data = _request(url, token)
-        except urllib.error.HTTPError as exc:
-            print(f"search failed on page {page}: {exc}", file=sys.stderr)
-            break
+        # 部分取得を成功とせず、通知ジョブが失敗を検知できるよう呼び出し元へ返す。
+        data = _request(url, token)
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             raise ValueError(f"GitHub Search returned an invalid items list on page {page}.")
+        if data.get("incomplete_results", False) is not False:
+            raise ValueError("Incomplete search result")
         batch = data["items"]
         validated = [
             item for raw in batch if (item := _normalize_repository(raw)) is not None
@@ -305,8 +304,8 @@ def rebuild_index() -> None:
         "",
         "Automated log of trending GitHub repositories, deduplicated across runs.",
         "",
-        "- Source: GitHub Search API (`created:>=<date> stars:>=25`, sorted by stars).",
-        "- Updated by `.github/workflows/fetch-trends.yml` every 2 hours.",
+        "- Source: GitHub Search API (`is:public created:>=<date> stars:>=25`, sorted by stars).",
+        "- Drafts are collected every 2 hours. [Review and publish by PR](docs/review.md).",
         "- Each daily file contains one section per run (UTC time).",
         "- Dedup state lives in `data/seen.json`.",
         "",
@@ -338,9 +337,13 @@ def main() -> int:
     since = (now.date() - timedelta(days=WINDOW_DAYS)).isoformat()
 
     all_items: dict[str, Repository] = {}
-    for language in LANGUAGES:
-        for item in search_repos(since, language, token):
-            all_items.setdefault(item["full_name"], item)
+    try:
+        for language in LANGUAGES:
+            for item in search_repos(since, language, token):
+                all_items.setdefault(item["full_name"], item)
+    except (OSError, ValueError):
+        print("error: GitHub Search failed", file=sys.stderr)
+        return 1
 
     seen = load_seen()
     new_items = [it for it in all_items.values() if it["full_name"] not in seen]
