@@ -2,10 +2,10 @@
 
 Automated log of trending GitHub repositories, deduplicated across runs.
 
-- Source: GitHub Search API (`created:>=<date> stars:>=25`, sorted by stars).
-- Updated by `.github/workflows/fetch-trends.yml` every 2 hours.
+- Source: GitHub Search API (`is:public created:>=<date> stars:>=25`, sorted by stars).
+- Drafts are collected every 2 hours. [Review and publish by PR](docs/review.md).
 - Each daily file contains one section per run (UTC time).
-- Dedup state lives in `data/seen.json`.
+- Dedup state lives in `data/seen.json` (90 days, up to 20,000 entries).
 
 ## Daily logs
 
@@ -82,5 +82,4 @@ Automated log of trending GitHub repositories, deduplicated across runs.
 
 ## App proposals
 
-- [2026-06-30](proposals/2026-06-30.md)
 - [2026-04-22](proposals/2026-04-22.md)
