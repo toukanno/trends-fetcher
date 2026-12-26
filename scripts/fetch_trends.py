@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parent.parent
 TRENDS_DIR = ROOT / "trends"
@@ -31,6 +34,8 @@ PER_PAGE = 50
 MAX_PAGES = 4
 LANGUAGES: tuple[str | None, ...] = (None,)  # None = all languages
 TYPE_SCRIPT = "TypeScript"
+REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in r"\`*_[]<>&|~@#.:!()"})
 
 GENRE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "ゲーム": ("game", "gaming", "unity", "unreal", "retro", "steam", "rpg"),
@@ -41,7 +46,49 @@ GENRE_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _request(url: str, token: str | None) -> dict:
+class Repository(TypedDict):
+    full_name: str
+    name: str
+    html_url: str
+    stargazers_count: int
+    language: str | None
+    description: str | None
+
+
+def _plain_text(value: object, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    # 外部テキストを単一行に整形し、制御文字や表示方向の切替を除く。
+    text = "".join(
+        " " if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char
+        for char in value[:limit]
+    )
+    return " ".join(text.split()) or None
+
+
+def _normalize_repository(item: object) -> Repository | None:
+    if not isinstance(item, dict):
+        return None
+    full_name = item.get("full_name")
+    stars = item.get("stargazers_count")
+    if not isinstance(full_name, str) or not REPOSITORY_NAME.fullmatch(full_name):
+        return None
+    name = full_name.split("/", 1)[1]
+    if name in {".", ".."} or type(stars) is not int or stars < 0:
+        return None
+
+    # URLとリポジトリ名は検証済みの識別子から組み立てる。
+    return {
+        "full_name": full_name,
+        "name": name,
+        "html_url": f"https://github.com/{full_name}",
+        "stargazers_count": stars,
+        "language": _plain_text(item.get("language"), 64),
+        "description": _plain_text(item.get("description"), 350),
+    }
+
+
+def _request(url: str, token: str | None) -> object:
     req = urllib.request.Request(
         url,
         headers={
@@ -56,13 +103,13 @@ def _request(url: str, token: str | None) -> dict:
         return json.load(resp)
 
 
-def search_repos(since: str, language: str | None, token: str | None) -> list[dict]:
+def search_repos(since: str, language: str | None, token: str | None) -> list[Repository]:
     q_parts = [f"created:>={since}", f"stars:>={MIN_STARS}"]
     if language:
         q_parts.append(f"language:{language}")
     query = " ".join(q_parts)
 
-    items: list[dict] = []
+    items: list[Repository] = []
     for page in range(1, MAX_PAGES + 1):
         url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode(
             {
@@ -78,8 +125,18 @@ def search_repos(since: str, language: str | None, token: str | None) -> list[di
         except urllib.error.HTTPError as exc:
             print(f"search failed on page {page}: {exc}", file=sys.stderr)
             break
-        batch = data.get("items", [])
-        items.extend(batch)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise ValueError(f"GitHub Search returned an invalid items list on page {page}.")
+        batch = data["items"]
+        validated = [
+            item for raw in batch if (item := _normalize_repository(raw)) is not None
+        ]
+        if len(validated) != len(batch):
+            print(
+                f"Skipped {len(batch) - len(validated)} invalid repositories on page {page}.",
+                file=sys.stderr,
+            )
+        items.extend(validated)
         if len(batch) < PER_PAGE:
             break
     return items
@@ -101,11 +158,11 @@ def save_seen(seen: set[str]) -> None:
 
 
 
-def build_proposal(item: dict) -> str:
+def build_proposal(item: Repository) -> str:
     """Create a concise application proposal from repository metadata."""
-    name = item["full_name"].split("/")[-1]
-    lang = item.get("language")
-    desc = (item.get("description") or "").strip()
+    name = item["name"]
+    lang = item["language"]
+    desc = item["description"] or ""
 
     if any(k in desc.lower() for k in ("agent", "assistant", "llm", "ai")):
         focus = "AI-assisted feature or internal automation"
@@ -118,18 +175,18 @@ def build_proposal(item: dict) -> str:
     else:
         focus = "rapid prototype for new app capabilities"
 
-    lang_hint = f" with {lang}" if lang else ""
+    lang_hint = f" with {lang.translate(MARKDOWN_ENTITIES)}" if lang else ""
     return f"Pilot `{name}` as a {focus}{lang_hint}."
 
 
-def _combined_text(item: dict) -> str:
-    desc = item.get("description") or ""
-    name = item.get("name") or ""
-    full_name = item.get("full_name") or ""
+def _combined_text(item: Repository) -> str:
+    desc = item["description"] or ""
+    name = item["name"]
+    full_name = item["full_name"]
     return f"{name} {full_name} {desc}".lower()
 
 
-def classify_genre(item: dict) -> str:
+def classify_genre(item: Repository) -> str:
     text = _combined_text(item)
     for genre, keywords in GENRE_KEYWORDS.items():
         if any(k in text for k in keywords):
@@ -137,14 +194,14 @@ def classify_genre(item: dict) -> str:
     return "その他"
 
 
-def branch_suggestion(item: dict) -> str:
-    base = (item.get("name") or "repo").lower()
+def branch_suggestion(item: Repository) -> str:
+    base = item["name"].lower()
     sanitized = "".join(ch if ch.isalnum() else "-" for ch in base).strip("-")
     sanitized = "-".join(part for part in sanitized.split("-") if part)
     return f"spike/{sanitized[:28] or 'repo'}"
 
 
-def append_proposals_section(now: datetime, new_items: list[dict]) -> Path:
+def append_proposals_section(now: datetime, new_items: list[Repository]) -> Path:
     PROPOSALS_DIR.mkdir(parents=True, exist_ok=True)
     today = now.date().isoformat()
     path = PROPOSALS_DIR / f"{today}.md"
@@ -162,7 +219,7 @@ def append_proposals_section(now: datetime, new_items: list[dict]) -> Path:
     if not new_items:
         lines.append("- No new repositories in this run. Revisit previous proposals and reprioritize roadmap.")
     else:
-        by_genre: dict[str, list[dict]] = {}
+        by_genre: dict[str, list[Repository]] = {}
         for item in new_items:
             genre = classify_genre(item)
             by_genre.setdefault(genre, []).append(item)
@@ -174,21 +231,21 @@ def append_proposals_section(now: datetime, new_items: list[dict]) -> Path:
             lines.append(f"### {genre} ({len(bucket)})")
             lines.append("")
             for item in bucket[:15]:
-                repo = item["full_name"]
+                repo = item["full_name"].translate(MARKDOWN_ENTITIES)
                 url = item["html_url"]
                 proposal = build_proposal(item)
                 branch = branch_suggestion(item)
                 lines.append(f"- **[{repo}]({url})**: {proposal} 推奨検証ブランチ: `{branch}`。")
             lines.append("")
 
-        ts_items = [item for item in new_items if item.get("language") == TYPE_SCRIPT]
+        ts_items = [item for item in new_items if item["language"] == TYPE_SCRIPT]
         if ts_items:
             lines.append(f"### TypeScript注目枠 ({len(ts_items)})")
             lines.append("")
             for item in ts_items[:10]:
-                repo = item["full_name"]
+                repo = item["full_name"].translate(MARKDOWN_ENTITIES)
                 url = item["html_url"]
-                stars = item.get("stargazers_count", 0)
+                stars = item["stargazers_count"]
                 branch = branch_suggestion(item)
                 lines.append(f"- **[{repo}]({url})** / ⭐ {stars:,} / branch `{branch}`")
     lines.append("")
@@ -198,18 +255,17 @@ def append_proposals_section(now: datetime, new_items: list[dict]) -> Path:
     return path
 
 
-def format_row(item: dict) -> str:
-    name = item["full_name"]
+def format_row(item: Repository) -> str:
+    name = item["full_name"].translate(MARKDOWN_ENTITIES)
     url = item["html_url"]
-    stars = item.get("stargazers_count", 0)
-    lang = item.get("language") or "—"
-    desc = (item.get("description") or "").replace("\n", " ").replace("|", "\\|").strip()
-    if not desc:
-        desc = "_(no description)_"
-    return f"| [{name}]({url}) | {stars:,} | {lang} | {desc} |"
+    stars = item["stargazers_count"]
+    lang = (item["language"] or "—").translate(MARKDOWN_ENTITIES)
+    desc = item["description"]
+    description = desc.translate(MARKDOWN_ENTITIES) if desc else "_(no description)_"
+    return f"| [{name}]({url}) | {stars:,} | {lang} | {description} |"
 
 
-def append_run_section(now: datetime, since: str, new_items: list[dict]) -> Path:
+def append_run_section(now: datetime, since: str, new_items: list[Repository]) -> Path:
     TRENDS_DIR.mkdir(parents=True, exist_ok=True)
     today = now.date().isoformat()
     path = TRENDS_DIR / f"{today}.md"
@@ -281,14 +337,14 @@ def main() -> int:
     now = datetime.now(timezone.utc)
     since = (now.date() - timedelta(days=WINDOW_DAYS)).isoformat()
 
-    all_items: dict[str, dict] = {}
+    all_items: dict[str, Repository] = {}
     for language in LANGUAGES:
         for item in search_repos(since, language, token):
             all_items.setdefault(item["full_name"], item)
 
     seen = load_seen()
     new_items = [it for it in all_items.values() if it["full_name"] not in seen]
-    new_items.sort(key=lambda it: it.get("stargazers_count", 0), reverse=True)
+    new_items.sort(key=lambda it: it["stargazers_count"], reverse=True)
 
     proposal_path = append_proposals_section(now, new_items)
 
