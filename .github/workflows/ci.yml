@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Superseded checks share a group. Manual, tag and scheduled runs stay independent.
+concurrency:
+  group: check-ci-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
