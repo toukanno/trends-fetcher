@@ -192,6 +192,44 @@ class ApiTests(unittest.TestCase):
             ft._request("https://example.invalid", None, sleep=lambda _: None)
         self.assertEqual(mocked.call_count, 1)
 
+    def test_rate_limited_403_retries(self):
+        # GitHub also reports rate limits as 403 with Retry-After, or with
+        # x-ratelimit-remaining: 0 and a near x-ratelimit-reset.
+        for headers in ({"Retry-After": "5"},
+                        {"x-ratelimit-remaining": "0",
+                         "x-ratelimit-reset": str(int(ft.time.time()) + 5)}):
+            sleeps = []
+            responses = [
+                urllib.error.HTTPError("url", 403, "err", headers, None),
+                io.BytesIO(b'{"items": []}'),
+            ]
+            with self.subTest(headers=headers), \
+                    patch.object(ft.urllib.request, "urlopen", side_effect=responses), \
+                    redirect_stderr(io.StringIO()):
+                result = ft._request("https://example.invalid", None, sleep=sleeps.append)
+            self.assertEqual(result, {"items": []})
+            self.assertEqual(len(sleeps), 1)
+            self.assertGreater(sleeps[0], 0)
+            self.assertLessEqual(sleeps[0], 5)
+
+    def test_plain_403_does_not_retry(self):
+        err = urllib.error.HTTPError("url", 403, "err", {}, None)
+        with patch.object(ft.urllib.request, "urlopen", side_effect=err) as mocked, \
+                self.assertRaises(ft.FetchError):
+            ft._request("https://example.invalid", None, sleep=lambda _: None)
+        self.assertEqual(mocked.call_count, 1)
+
+    def test_long_rate_limit_wait_does_not_retry_early(self):
+        for headers in ({"Retry-After": "3600"},
+                        {"x-ratelimit-remaining": "0",
+                         "x-ratelimit-reset": str(int(ft.time.time()) + 3600)}):
+            err = urllib.error.HTTPError("url", 403, "err", headers, None)
+            with self.subTest(headers=headers), \
+                    patch.object(ft.urllib.request, "urlopen", side_effect=err) as mocked, \
+                    self.assertRaises(ft.FetchError):
+                ft._request("https://example.invalid", None, sleep=lambda _: None)
+            self.assertEqual(mocked.call_count, 1)
+
     def test_timeout_retries_bounded(self):
         with patch.object(ft.urllib.request, "urlopen", side_effect=TimeoutError) as mocked, \
                 redirect_stderr(io.StringIO()), self.assertRaises(ft.FetchError):

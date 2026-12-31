@@ -141,12 +141,42 @@ def _normalize_repository(item: object) -> Repository | None:
     }
 
 
-def _retry_delay(attempt: int, exc: BaseException) -> float:
-    """Backoff before the next attempt, honouring Retry-After when present."""
-    if isinstance(exc, urllib.error.HTTPError):
-        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+def _is_rate_limited(exc: urllib.error.HTTPError) -> bool:
+    """GitHub reports rate limits as 429, or as 403 with rate-limit headers.
+
+    A plain 403 (for example a token without access) carries neither
+    Retry-After nor x-ratelimit-remaining: 0 and must not be retried.
+    """
+    if exc.code == 429:
+        return True
+    if exc.code != 403 or not exc.headers:
+        return False
+    return (
+        exc.headers.get("Retry-After") is not None
+        or exc.headers.get("x-ratelimit-remaining") == "0"
+    )
+
+
+def _retry_delay(attempt: int, exc: BaseException) -> float | None:
+    """Backoff before the next attempt, honouring Retry-After when present.
+
+    Returns None when the server asks for a wait longer than
+    RETRY_MAX_DELAY: retrying sooner would ignore the rate limit, so the
+    run fails instead and the next scheduled run tries again.
+    """
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers:
+        retry_after = exc.headers.get("Retry-After")
         if retry_after and retry_after.isascii() and retry_after.isdecimal():
-            return min(float(retry_after), RETRY_MAX_DELAY)
+            wait = float(retry_after)
+            return wait if wait <= RETRY_MAX_DELAY else None
+        if exc.headers.get("x-ratelimit-remaining") == "0":
+            reset = exc.headers.get("x-ratelimit-reset")
+            if reset and reset.isascii() and reset.isdecimal():
+                wait = float(reset) - time.time()
+                if wait > RETRY_MAX_DELAY:
+                    return None
+                if wait > 0:
+                    return wait
     return min(RETRY_BASE_DELAY * (2**attempt), RETRY_MAX_DELAY)
 
 
@@ -172,15 +202,20 @@ def _request(url: str, token: str | None, sleep=time.sleep) -> object:
                     raise FetchError("Search response too large")
                 return json.loads(payload)
         except urllib.error.HTTPError as exc:
-            # 429 (rate limit) and 5xx are transient; other 4xx will not
-            # succeed on retry.
-            if exc.code != 429 and exc.code < 500:
+            # Rate limits (429, or 403 with rate-limit headers) and 5xx
+            # are transient; other 4xx will not succeed on retry.
+            if not _is_rate_limited(exc) and exc.code < 500:
                 raise FetchError(f"GitHub API request failed: HTTP {exc.code} for {url}") from exc
             last_exc = exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             last_exc = exc
         if attempt < REQUEST_ATTEMPTS - 1:
             delay = _retry_delay(attempt, last_exc)
+            if delay is None:
+                raise FetchError(
+                    "GitHub API rate limit wait exceeds "
+                    f"{RETRY_MAX_DELAY:.0f}s; not retrying early"
+                ) from last_exc
             print(
                 f"request failed ({type(last_exc).__name__}); retrying in {delay:.0f}s "
                 f"(attempt {attempt + 2}/{REQUEST_ATTEMPTS})",
